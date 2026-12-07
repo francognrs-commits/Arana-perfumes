@@ -1,3 +1,5 @@
+
+
 import html
 import os
 import re
@@ -16,25 +18,37 @@ CHAT_ID = os.environ.get("CHAT_ID", "")
 # ==========================================
 # FILTROS DE BÚSQUEDA, PRECIOS Y OFERTAS
 # ==========================================
-DESCUENTO_MINIMO = 30         # % mínimo de descuento real (ej: 30%)
-DESCUENTO_MAXIMO = 85         # Tope para descartar errores de carga (ej: 85%)
-MIN_CUOTAS_DESTACADAS = 6     # Si tiene >= 20% off + 6 o más cuotas sin interés, también avisa
-MAX_OFERTAS_POR_CORRIDA = 25  # Tope para no saturar Telegram
-COMPARAR_CON_ML = True        # Cruza cada oferta de perfumería contra Tiendas Oficiales de ML
+DESCUENTO_MINIMO = 30          # % mínimo de descuento real o promedio en combo
+DESCUENTO_MAXIMO = 85          # Tope para descartar errores de carga
+MIN_CUOTAS_DESTACADAS = 6      # Si tiene >= 20% off + 6 o más cuotas sin interés, también avisa
+MAX_OFERTAS_POR_CORRIDA = 25   # Tope para no saturar Telegram
+INTENTAR_ML_HTML = True        # Intenta leer listado web de ML como respaldo
 
-# Techos opcionales en pesos (0 = sin límite). Útil para filtrar precios inflados.
-PRECIO_MAXIMO_ARABES = 0      # Ej: 120000 si querés cortar árabes carísimos
-PRECIO_MAXIMO_GENERAL = 0     # Ej: 350000 si querés poner un tope general
+PRECIO_MAXIMO_ARABES = 0       # Ej: 120000 si querés poner tope a árabes
+PRECIO_MAXIMO_NACIONALES = 0   # Ej: 65000 si querés poner tope a nacionales/accesibles
+PRECIO_MAXIMO_GENERAL = 0      # Ej: 350000 si querés poner tope general
 
 MARCAS = [
-    # Árabes / Nicho accesible
+    # Objetivo principal (foco alto)
+    "jean paul gaultier",
+    "tom ford",
+    # Árabes y nicho accesible
     "maison alhambra",
     "lattafa",
     "armaf",
     "rayhaan",
     "french avenue",
     "al haramain",
-    # Diseñador clásico y lujo
+    "rasasi",
+    "afnan",
+    "swiss arabian",
+    # Nicho y alta perfumería
+    "xerjoff",
+    "mancera",
+    "montale",
+    "creed",
+    "parfums de marly",
+    # Diseñador clásico, lujo y hallazgos con buen perfil
     "carolina herrera",
     "givenchy",
     "versace",
@@ -42,7 +56,15 @@ MARCAS = [
     "dior",
     "kenzo",
     "bvlgari",
-    # Frescos, diarios y líneas puntuales
+    "paco rabanne",
+    "yves saint laurent",
+    "lalique",
+    "mercedes benz",
+    "issey miyake",
+    # Nacionales y accesibles para cazar barato
+    "bensimon",
+    "giesso",
+    "antonio banderas",
     "adolfo dominguez",
     "starwalker",
     "tommy hilfiger",
@@ -56,6 +78,19 @@ MARCAS_ARABES = {
     "rayhaan",
     "french avenue",
     "al haramain",
+    "rasasi",
+    "afnan",
+    "swiss arabian",
+}
+
+MARCAS_NACIONALES_ACCESIBLES = {
+    "bensimon",
+    "giesso",
+    "antonio banderas",
+    "adolfo dominguez",
+    "starwalker",
+    "tommy hilfiger",
+    "benetton",
 }
 
 PALABRAS_EXCLUIDAS = [
@@ -97,17 +132,17 @@ HEADERS = {
         "Chrome/124.0.0.0 Safari/537.36"
     ),
     "Accept-Language": "es-AR,es;q=0.9",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
 }
 
 SESSION = requests.Session()
 SESSION.headers.update(HEADERS)
 
-# Caché en memoria para no repetir consultas a ML en la misma corrida
-CACHE_REFERENCIA_ML = {}
+CACHE_ML_HTML = {}
 
 
 # ==========================================
-# FUNCIONES AUXILIARES
+# FUNCIONES AUXILIARES Y PROMOS DE COMBO
 # ==========================================
 def limpiar_precio(texto):
     """Convierte formatos argentinos ('$ 145.900,50' o '$145.900') a float."""
@@ -128,6 +163,19 @@ def limpiar_precio(texto):
         return 0.0
 
 
+def normalizar_fragancia(titulo):
+    """Extrae una clave limpia de fragancia para comparar entre tiendas."""
+    t = titulo.lower()
+    t = re.sub(r"\b\d+\s*ml\b", " ", t)
+    t = re.sub(
+        r"\b(eau|de|parfum|toilette|cologne|edt|edp|edc|perfume|hombre|mujer|unisex|for|men|women|spray|x)\b",
+        " ",
+        t,
+    )
+    palabras = [p for p in re.findall(r"[a-z0-9]+", t) if len(p) > 1]
+    return " ".join(palabras[:5])
+
+
 def es_producto_valido(titulo, marca):
     """Filtra decants, cremas, réplicas y verifica que corresponda a la marca."""
     t = titulo.lower()
@@ -143,20 +191,52 @@ def supera_tope_precio(precio, marca):
     """Devuelve True si el precio supera algún techo configurado."""
     if precio <= 0:
         return True
+    m = marca.lower()
     if PRECIO_MAXIMO_GENERAL > 0 and precio > PRECIO_MAXIMO_GENERAL:
         return True
-    if marca.lower() in MARCAS_ARABES and PRECIO_MAXIMO_ARABES > 0 and precio > PRECIO_MAXIMO_ARABES:
+    if m in MARCAS_ARABES and PRECIO_MAXIMO_ARABES > 0 and precio > PRECIO_MAXIMO_ARABES:
+        return True
+    if m in MARCAS_NACIONALES_ACCESIBLES and PRECIO_MAXIMO_NACIONALES > 0 and precio > PRECIO_MAXIMO_NACIONALES:
         return True
     return False
 
 
+def analizar_promo_combo(texto_promo):
+    """
+    Evalúa promos tipo 2x1 o 2da unidad al X% OFF.
+    Devuelve (ahorro_promedio_pct, etiqueta_promo).
+    """
+    if not texto_promo:
+        return 0, ""
+
+    t = texto_promo.lower()
+
+    if re.search(r"\b2x1\b", t):
+        return 50, "2x1 (~50% c/u)"
+
+    # Busca patrones como "2da unidad al 50%", "segunda unidad 60% off", "2do al 70%"
+    match_segunda = re.search(
+        r"(?:2da|2do|segunda|segundo)\s+unidad(?:\s+al|\s+con|\s+de)?\s*(\d{2})\s*%",
+        t,
+    )
+    if match_segunda:
+        pct_segunda = int(match_segunda.group(1))
+        promedio = round(pct_segunda / 2)
+        return promedio, f"2da unid. {pct_segunda}% off (~{promedio}% prom.)"
+
+    return 0, ""
+
+
 def califica_oferta(descuento, cuotas_sin_interes, promo_texto):
     """Define si la publicación entra como alerta."""
-    if DESCUENTO_MINIMO <= descuento <= DESCUENTO_MAXIMO:
+    ahorro_combo, _ = analizar_promo_combo(promo_texto)
+    descuento_efectivo = max(descuento, ahorro_combo)
+
+    if DESCUENTO_MINIMO <= descuento_efectivo <= DESCUENTO_MAXIMO:
         return True
-    if descuento >= 20 and cuotas_sin_interes >= MIN_CUOTAS_DESTACADAS:
+    if descuento_efectivo >= 20 and cuotas_sin_interes >= MIN_CUOTAS_DESTACADAS:
         return True
-    if promo_texto and any(k in promo_texto.lower() for k in ["2x1", "3x2", "2da unidad", "off"]):
+    if ahorro_combo >= 25:
         return True
     return False
 
@@ -166,65 +246,42 @@ def formatear_pesos(valor):
 
 
 # ==========================================
-# REFERENCIA DE PRECIO EN MERCADO LIBRE
+# REFERENCIA EN MERCADO LIBRE (WEB HTML)
 # ==========================================
-def obtener_referencia_ml(marca, titulo):
-    """Busca precio de referencia en tiendas oficiales de ML para comparar."""
-    if not COMPARAR_CON_ML:
+def buscar_referencia_ml_html(marca, titulo):
+    """Intenta obtener un precio mínimo de referencia desde el listado web de ML."""
+    if not INTENTAR_ML_HTML:
         return None
 
-    # Arma una consulta corta con marca + primeras palabras clave relevantes
-    palabras = [
-        p for p in re.findall(r"[a-zA-Z0-9]+", titulo.lower())
-        if len(p) > 2 and p not in {"eau", "parfum", "toilette", "edt", "edp", "ml", "perfume", "hombre", "mujer"}
-    ]
-    clave_busqueda = " ".join(palabras[:4]) if palabras else marca
-    if clave_busqueda in CACHE_REFERENCIA_ML:
-        return CACHE_REFERENCIA_ML[clave_busqueda]
+    clave = normalizar_fragancia(titulo) or marca
+    if clave in CACHE_ML_HTML:
+        return CACHE_ML_HTML[clave]
 
-    url = "https://api.mercadolibre.com/sites/MLA/search"
-    params = {
-        "q": clave_busqueda,
-        "official_store": "all",
-        "category": "MLA1276",
-        "limit": 10,
-    }
+    slug = re.sub(r"[^a-z0-9]+", "-", clave).strip("-")
+    if not slug:
+        CACHE_ML_HTML[clave] = None
+        return None
+
+    url = f"https://listado.mercadolibre.com.ar/{slug}_Tienda_all_NoIndex_True"
     try:
-        resp = SESSION.get(url, params=params, timeout=8)
+        resp = SESSION.get(url, timeout=8)
         if resp.status_code != 200:
-            CACHE_REFERENCIA_ML[clave_busqueda] = None
+            CACHE_ML_HTML[clave] = None
             return None
 
-        precios = []
-        for item in resp.json().get("results", []):
-            t = item.get("title", "")
-            p = float(item.get("price") or 0)
-            if p > 10000 and es_producto_valido(t, marca):
-                precios.append(p)
+        soup = BeautifulSoup(resp.text, "html.parser")
+        montos = []
+        for el in soup.select(".andes-money-amount__fraction"):
+            val = limpiar_precio(el.get_text(" ", strip=True))
+            if 15000 <= val <= 1500000:
+                montos.append(val)
 
-        referencia = min(precios) if precios else None
-        CACHE_REFERENCIA_ML[clave_busqueda] = referencia
-        time.sleep(0.15)
-        return referencia
+        ref = min(montos) if montos else None
+        CACHE_ML_HTML[clave] = ref
+        return ref
     except Exception:
-        CACHE_REFERENCIA_ML[clave_busqueda] = None
+        CACHE_ML_HTML[clave] = None
         return None
-
-
-def armar_comparativa_ml(precio_tienda, marca, titulo):
-    """Genera el texto comparativo contra Mercado Libre tienda oficial."""
-    ref_ml = obtener_referencia_ml(marca, titulo)
-    if not ref_ml or ref_ml <= 0:
-        return ""
-
-    diferencia = precio_tienda - ref_ml
-    porcentaje_dif = abs(round((diferencia / ref_ml) * 100))
-
-    if precio_tienda < ref_ml * 0.96:
-        return f"📉 Mejor que ML oficial ({formatear_pesos(ref_ml)} → -{porcentaje_dif}%)"
-    if precio_tienda > ref_ml * 1.04:
-        return f"⚠️ Más caro que ML oficial ({formatear_pesos(ref_ml)} → +{porcentaje_dif}%)"
-    return f"⚖️ Similar a ML oficial ({formatear_pesos(ref_ml)})"
 
 
 # ==========================================
@@ -242,7 +299,6 @@ def buscar_mercadolibre(marca):
     try:
         resp = SESSION.get(url, params=params, timeout=10)
         if resp.status_code != 200:
-            print(f"[ML] {marca}: HTTP {resp.status_code}")
             return ofertas
         data = resp.json()
         for item in data.get("results", []):
@@ -264,6 +320,7 @@ def buscar_mercadolibre(marca):
                 ofertas.append({
                     "tienda": f"ML ({tienda_of})",
                     "titulo": titulo,
+                    "clave": normalizar_fragancia(titulo),
                     "precio": precio,
                     "precio_lista": precio_lista,
                     "descuento": descuento,
@@ -273,7 +330,7 @@ def buscar_mercadolibre(marca):
                     "link": item.get("permalink", ""),
                 })
     except Exception as e:
-        print(f"[ML] Error buscando '{marca}': {e}")
+        print(f"[ML API] Error buscando '{marca}': {e}")
     return ofertas
 
 
@@ -322,18 +379,21 @@ def buscar_vtex(nombre_tienda, dominio, marca):
                     cuotas_si = max(cuotas_si, int(inst.get("NumberOfInstallments") or 0))
 
             teasers = [t.get("Name", "") for t in (offer.get("Teasers") or []) if t.get("Name")]
-            promo_texto = " | ".join(teasers[:2])
+            texto_raw_promo = " | ".join(teasers[:3])
+            _, etiqueta_combo = analizar_promo_combo(texto_raw_promo)
+            promo_texto = etiqueta_combo or (" | ".join(teasers[:2]))
 
-            if precio > 0 and califica_oferta(descuento, cuotas_si, promo_texto):
+            if precio > 0 and califica_oferta(descuento, cuotas_si, texto_raw_promo):
                 ofertas.append({
                     "tienda": nombre_tienda,
                     "titulo": titulo,
+                    "clave": normalizar_fragancia(titulo),
                     "precio": precio,
                     "precio_lista": precio_lista if precio_lista > precio else 0,
                     "descuento": descuento,
                     "cuotas": cuotas_si,
                     "promo": promo_texto,
-                    "comparativa": armar_comparativa_ml(precio, marca, titulo),
+                    "comparativa": "",
                     "link": prod.get("link", f"https://{dominio}"),
                 })
     except Exception as e:
@@ -391,28 +451,69 @@ def buscar_web_generica(nombre_tienda, url_template, dominio_base, marca):
             if match_cuotas:
                 cuotas_si = int(match_cuotas.group(1))
 
-            promo_texto = ""
-            for palabra in ["2x1", "3x2", "2da unidad", "transferencia"]:
-                if palabra in texto_card:
-                    promo_texto = palabra.upper()
-                    break
+            _, etiqueta_combo = analizar_promo_combo(texto_card)
+            promo_texto = etiqueta_combo
 
-            if precio > 0 and califica_oferta(descuento, cuotas_si, promo_texto):
+            if precio > 0 and califica_oferta(descuento, cuotas_si, texto_card):
                 href = urljoin(dominio_base, link_tag["href"])
                 ofertas.append({
                     "tienda": nombre_tienda,
                     "titulo": titulo,
+                    "clave": normalizar_fragancia(titulo),
                     "precio": precio,
                     "precio_lista": precio_lista if precio_lista > precio else 0,
                     "descuento": descuento,
                     "cuotas": cuotas_si,
                     "promo": promo_texto,
-                    "comparativa": armar_comparativa_ml(precio, marca, titulo),
+                    "comparativa": "",
                     "link": href,
                 })
     except Exception as e:
         print(f"[{nombre_tienda}] Error buscando '{marca}': {e}")
     return ofertas
+
+
+# ==========================================
+# COMPARATIVA CRUZADA (TIENDAS + ML WEB)
+# ==========================================
+def aplicar_comparativas(ofertas):
+    """Compara cada oferta contra otras tiendas del relevamiento y contra ML web."""
+    por_clave = {}
+    for o in ofertas:
+        clave = o.get("clave") or ""
+        if clave:
+            por_clave.setdefault(clave, []).append(o)
+
+    comparadas = 0
+    for o in ofertas:
+        clave = o.get("clave") or ""
+        companieras = [
+            x for x in por_clave.get(clave, [])
+            if x["tienda"] != o["tienda"] and x["precio"] > 0
+        ]
+
+        if companieras:
+            menor = min(companieras, key=lambda x: x["precio"])
+            if o["precio"] <= menor["precio"] * 0.98:
+                o["comparativa"] = f"🏆 Más barato que {menor['tienda']} ({formatear_pesos(menor['precio'])})"
+            elif o["precio"] >= menor["precio"] * 1.02:
+                o["comparativa"] = f"📉 {menor['tienda']} lo tiene a {formatear_pesos(menor['precio'])}"
+            else:
+                o["comparativa"] = f"⚖️ Igual que {menor['tienda']} ({formatear_pesos(menor['precio'])})"
+            comparadas += 1
+            continue
+
+        ref_ml = buscar_referencia_ml_html(o["titulo"].split()[0], o["titulo"])
+        if ref_ml and ref_ml > 0:
+            if o["precio"] < ref_ml * 0.96:
+                o["comparativa"] = f"📉 Mejor que ML ({formatear_pesos(ref_ml)})"
+            elif o["precio"] > ref_ml * 1.04:
+                o["comparativa"] = f"⚠️ ML oficial desde {formatear_pesos(ref_ml)}"
+            else:
+                o["comparativa"] = f"⚖️ Similar a ML ({formatear_pesos(ref_ml)})"
+            comparadas += 1
+
+    print(f"Comparativas generadas en esta corrida: {comparadas}")
 
 
 # ==========================================
@@ -442,6 +543,8 @@ def despachar_alertas(ofertas):
             vistas.add(o["link"])
             unicas.append(o)
 
+    aplicar_comparativas(unicas)
+
     unicas.sort(key=lambda x: (x["descuento"], x["cuotas"]), reverse=True)
     top_ofertas = unicas[:MAX_OFERTAS_POR_CORRIDA]
 
@@ -466,49 +569,4 @@ def despachar_alertas(ofertas):
             extras.append(f"🏷️ {html.escape(o['promo'])}")
         if o.get("comparativa"):
             extras.append(html.escape(o["comparativa"]))
-        linea_extra = f"\n{' | '.join(extras)}" if extras else ""
-
-        item_txt = (
-            f"• <b>{tienda}</b> — {titulo}\n"
-            f"  {linea_precio}{linea_extra}\n"
-            f"  <a href=\"{o['link']}\">Ver publicación</a>\n\n"
-        )
-
-        if len(bloque) + len(item_txt) > 3800:
-            enviar_telegram(bloque)
-            bloque = item_txt
-            time.sleep(1)
-        else:
-            bloque += item_txt
-
-    if bloque.strip():
-        enviar_telegram(bloque)
-
-
-# ==========================================
-# EJECUCIÓN PRINCIPAL
-# ==========================================
-def main():
-    todas = []
-    print(f"Iniciando escaneo de {len(MARCAS)} marcas...")
-
-    for marca in MARCAS:
-        print(f"--- Buscando: {marca} ---")
-        todas.extend(buscar_mercadolibre(marca))
-        time.sleep(0.25)
-
-        for nombre, dominio in TIENDAS_VTEX.items():
-            todas.extend(buscar_vtex(nombre, dominio, marca))
-            time.sleep(0.2)
-
-        for nombre, url_tpl, dom_base in TIENDAS_WEB:
-            todas.extend(buscar_web_generica(nombre, url_tpl, dom_base, marca))
-            time.sleep(0.2)
-
-    print(f"Total bruto encontrado: {len(todas)}")
-    despachar_alertas(todas)
-
-
-if __name__ == "__main__":
-    main()
-        
+        linea_extra = f"\n{' | 
