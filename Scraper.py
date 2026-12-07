@@ -1,111 +1,421 @@
+import html
 import os
 import re
-import urllib.parse
+import time
+from urllib.parse import quote_plus, urljoin
+
 import requests
 from bs4 import BeautifulSoup
 
+# ==========================================
+# CONFIGURACIÓN DE TELEGRAM (desde Secrets)
+# ==========================================
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
-CHAT_ID = os.environ.get("CHAT_ID", "9282146883")
-PRECIO_MAXIMO = 200000
+CHAT_ID = os.environ.get("CHAT_ID", "")
 
-BUSQUEDAS = [
-    "perfume Tom Ford",
-    "perfume Valentino",
+# ==========================================
+# FILTROS DE BÚSQUEDA Y OFERTAS
+# ==========================================
+DESCUENTO_MINIMO = 30        # % mínimo de descuento real (ej: 30%)
+DESCUENTO_MAXIMO = 85        # Tope para descartar errores de carga (ej: 99% off)
+MIN_CUOTAS_DESTACADAS = 6    # Si tiene >= 20% off + 6 o más cuotas sin interés, también avisa
+MAX_OFERTAS_POR_CORRIDA = 25 # Tope para no saturar Telegram
+
+MARCAS = [
+    # Árabes / Nicho accesible
+    "maison alhambra",
+    "lattafa",
+    "armaf",
+    "rayhaan",
+    "french avenue",
+    "al haramain",
+    # Diseñador clásico y lujo
+    "carolina herrera",
+    "givenchy",
+    "versace",
+    "armani",
+    "dior",
+    "kenzo",
+    "bvlgari",
+    # Frescos, diarios y líneas puntuales
+    "adolfo dominguez",
+    "starwalker",
+    "tommy hilfiger",
+    "benetton",
 ]
 
+# Palabras bloqueadas para evitar decants, réplicas y productos que no son perfume
 PALABRAS_EXCLUIDAS = [
-    "decant",
-    "vial",
-    "muestra",
-    "tester vacio",
-    "frasco vacio",
-    "envase vacio",
-    "5ml",
-    "10ml",
-    "5 ml",
-    "10 ml",
+    "decant", "muestra", "vial", "sample", "fraccionado",
+    "5ml", "5 ml", "10ml", "10 ml", "15ml", "15 ml", "20ml", "20 ml",
+    "desodorante", "deodorant", "deo ", "crema", "locion corporal",
+    "body lotion", "body splash", "body mist", "after shave", "balsamo",
+    "bálsamo", "gel de ducha", "shower gel", "shampoo", "jabon", "jabón",
+    "replica", "réplica", "imitacion", "imitación", "inspirado", "alternativo",
+    "tester sin caja", "recarga", "refill", "bolso", "neceser", "reloj", "anteojos",
+]
+
+# ==========================================
+# TIENDAS (Verificar dominios si alguna cambia)
+# ==========================================
+# Perfumerías grandes que suelen usar arquitectura VTEX
+TIENDAS_VTEX = {
+    "Juleriaque": "www.juleriaque.com.ar",
+    "Parfumerie": "www.parfumerie.com.ar",
+    "Rouge": "www.perfumeriasrouge.com",
+    "Pigmento": "www.perfumeriaspigmento.com.ar",
+    "Cortassa": "www.cortassa.com.ar",
+    "Las Margaritas": "www.lasmargaritas.com.ar",
+    "Farmacity": "www.farmacity.com",
+}
+
+# Perfumerías con TiendaNube / WooCommerce / Web propia
+# Formato: ("Nombre", "URL de búsqueda con {q}", "Dominio base")
+TIENDAS_WEB = [
+    ("Fiorani", "https://www.fiorani.com.ar/search/?q={q}", "https://www.fiorani.com.ar"),
+    ("El Balcón", "https://www.elbalcon.com.ar/search/?q={q}", "https://www.elbalcon.com.ar"),
+    ("Lumia", "https://www.lumiaperfumeria.com.ar/search/?q={q}", "https://www.lumiaperfumeria.com.ar"),
+    ("Perfumarte", "https://www.perfumarte.com.ar/search/?q={q}", "https://www.perfumarte.com.ar"),
+    ("Perfumes Cor", "https://www.perfumescor.com.ar/search/?q={q}", "https://www.perfumescor.com.ar"),
+    ("Bagliore", "https://www.bagliore.com.ar/search/?q={q}", "https://www.bagliore.com.ar"),
 ]
 
 HEADERS = {
     "User-Agent": (
-        "Mozilla/5.0 (Linux; Android 13; Mobile) "
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/124.0.0.0 Mobile Safari/537.36"
-    )
+        "Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Accept-Language": "es-AR,es;q=0.9",
 }
 
+SESSION = requests.Session()
+SESSION.headers.update(HEADERS)
 
-def parsear_precio(texto):
+
+# ==========================================
+# FUNCIONES AUXILIARES
+# ==========================================
+def limpiar_precio(texto):
+    """Convierte formatos argentinos ('$ 145.900,50' o '$145.900') a float."""
     if not texto:
-        return None
-    limpio = texto.split(",")[0]
-    numeros = re.sub(r"[^\d]", "", limpio)
-    return int(numeros) if numeros else None
+        return 0.0
+    limpio = re.sub(r"[^\d,\.]", "", str(texto))
+    if not limpio:
+        return 0.0
+    if "," in limpio:
+        limpio = limpio.replace(".", "").replace(",", ".")
+    elif re.search(r"\.\d{2}$", limpio):
+        pass
+    else:
+        limpio = limpio.replace(".", "")
+    try:
+        return float(limpio)
+    except ValueError:
+        return 0.0
 
 
-def enviar_telegram(mensaje):
+def es_producto_valido(titulo, marca):
+    """Filtra decants, cremas, réplicas y verifica que corresponda a la marca."""
+    t = titulo.lower()
+    if any(p in t for p in PALABRAS_EXCLUIDAS):
+        return False
+    palabras_marca = [w for w in marca.lower().split() if len(w) > 2]
+    if palabras_marca and not any(w in t for w in palabras_marca):
+        return False
+    return True
+
+
+def califica_oferta(descuento, cuotas_sin_interes, promo_texto):
+    """Define si la publicación entra como alerta."""
+    if DESCUENTO_MINIMO <= descuento <= DESCUENTO_MAXIMO:
+        return True
+    if descuento >= 20 and cuotas_sin_interes >= MIN_CUOTAS_DESTACADAS:
+        return True
+    if promo_texto and any(k in promo_texto.lower() for k in ["2x1", "3x2", "2da unidad", "off"]):
+        return True
+    return False
+
+
+def formatear_pesos(valor):
+    return f"${valor:,.0f}".replace(",", ".")
+
+
+# ==========================================
+# MOTOR 1: MERCADO LIBRE (TIENDAS OFICIALES)
+# ==========================================
+def buscar_mercadolibre(marca):
+    ofertas = []
+    url = "https://api.mercadolibre.com/sites/MLA/search"
+    params = {
+        "q": f"perfume {marca}",
+        "official_store": "all",
+        "category": "MLA1276",  # Perfumes y Fragancias
+        "limit": 20,
+    }
+    try:
+        resp = SESSION.get(url, params=params, timeout=10)
+        if resp.status_code != 200:
+            print(f"[ML] {marca}: HTTP {resp.status_code}")
+            return ofertas
+        data = resp.json()
+        for item in data.get("results", []):
+            titulo = item.get("title", "")
+            if not es_producto_valido(titulo, marca):
+                continue
+
+            precio = float(item.get("price") or 0)
+            precio_lista = float(item.get("original_price") or 0)
+            if precio <= 0 or precio_lista <= precio:
+                continue
+
+            descuento = round((1 - (precio / precio_lista)) * 100)
+            inst = item.get("installments") or {}
+            cuotas_si = inst.get("quantity", 0) if inst.get("rate") == 0 else 0
+            tienda_of = item.get("official_store_name") or "Tienda Oficial ML"
+
+            if califica_oferta(descuento, cuotas_si, ""):
+                ofertas.append({
+                    "tienda": f"ML ({tienda_of})",
+                    "titulo": titulo,
+                    "precio": precio,
+                    "precio_lista": precio_lista,
+                    "descuento": descuento,
+                    "cuotas": cuotas_si,
+                    "promo": "",
+                    "link": item.get("permalink", ""),
+                })
+    except Exception as e:
+        print(f"[ML] Error buscando '{marca}': {e}")
+    return ofertas
+
+
+# ==========================================
+# MOTOR 2: PERFUMERÍAS VTEX (API CATÁLOGO)
+# ==========================================
+def buscar_vtex(nombre_tienda, dominio, marca):
+    ofertas = []
+    url = f"https://{dominio}/api/catalog_system/pub/products/search/"
+    params = {"ft": marca, "_from": 0, "_to": 15}
+    try:
+        resp = SESSION.get(url, params=params, timeout=10)
+        if resp.status_code not in (200, 206):
+            print(f"[{nombre_tienda}] {marca}: HTTP {resp.status_code}")
+            return ofertas
+        productos = resp.json()
+        if not isinstance(productos, list):
+            return ofertas
+
+        for prod in productos:
+            titulo = prod.get("productName", "")
+            if not es_producto_valido(titulo, marca):
+                continue
+
+            items = prod.get("items") or []
+            if not items:
+                continue
+            sellers = items[0].get("sellers") or []
+            if not sellers:
+                continue
+            offer = sellers[0].get("commertialOffer") or {}
+
+            if (offer.get("AvailableQuantity") or 0) <= 0:
+                continue
+
+            precio = float(offer.get("Price") or 0)
+            precio_lista = float(offer.get("ListPrice") or 0)
+            descuento = round((1 - (precio / precio_lista)) * 100) if precio_lista > precio > 0 else 0
+
+            # Detectar máximo de cuotas sin interés
+            cuotas_si = 0
+            for inst in offer.get("Installments") or []:
+                if inst.get("InterestRate") == 0:
+                    cuotas_si = max(cuotas_si, int(inst.get("NumberOfInstallments") or 0))
+
+            # Detectar promociones (2x1, bancos, etc.)
+            teasers = [t.get("Name", "") for t in (offer.get("Teasers") or []) if t.get("Name")]
+            promo_texto = " | ".join(teasers[:2])
+
+            if precio > 0 and califica_oferta(descuento, cuotas_si, promo_texto):
+                ofertas.append({
+                    "tienda": nombre_tienda,
+                    "titulo": titulo,
+                    "precio": precio,
+                    "precio_lista": precio_lista if precio_lista > precio else 0,
+                    "descuento": descuento,
+                    "cuotas": cuotas_si,
+                    "promo": promo_texto,
+                    "link": prod.get("link", f"https://{dominio}"),
+                })
+    except Exception as e:
+        print(f"[{nombre_tienda}] Error buscando '{marca}': {e}")
+    return ofertas
+
+
+# ==========================================
+# MOTOR 3: PERFUMERÍAS WEB / TIENDANUBE
+# ==========================================
+def buscar_web_generica(nombre_tienda, url_template, dominio_base, marca):
+    ofertas = []
+    url = url_template.format(q=quote_plus(marca))
+    try:
+        resp = SESSION.get(url, timeout=10)
+        if resp.status_code != 200:
+            print(f"[{nombre_tienda}] {marca}: HTTP {resp.status_code}")
+            return ofertas
+
+        soup = BeautifulSoup(resp.text, "html.parser")
+        tarjetas = soup.select(
+            ".js-item-product, .item-product, .product-item, li.product, .product-card"
+        )
+
+        for card in tarjetas[:15]:
+            link_tag = card.select_one("a[href]")
+            titulo_tag = card.select_one(
+                ".js-item-name, .item-name, .product-title, .woocommerce-loop-product__title, h2, h3"
+            )
+            if not link_tag or not titulo_tag:
+                continue
+
+            titulo = titulo_tag.get_text(" ", strip=True)
+            if not es_producto_valido(titulo, marca):
+                continue
+
+            precio_tag = card.select_one(
+                ".js-price-display, .item-price, ins .amount, .price-now, .special-price"
+            )
+            precio_viejo_tag = card.select_one(
+                ".js-compare-price-display, .price-compare, del .amount, del, .old-price"
+            )
+
+            precio = limpiar_precio(precio_tag.get_text() if precio_tag else "")
+            precio_lista = limpiar_precio(precio_viejo_tag.get_text() if precio_viejo_tag else "")
+
+            descuento = round((1 - (precio / precio_lista)) * 100) if precio_lista > precio > 0 else 0
+
+            texto_card = card.get_text(" ", strip=True).lower()
+            cuotas_si = 0
+            match_cuotas = re.search(r"(\d+)\s*cuotas?\s*sin\s*inter", texto_card)
+            if match_cuotas:
+                cuotas_si = int(match_cuotas.group(1))
+
+            promo_texto = ""
+            for palabra in ["2x1", "3x2", "2da unidad", "transferencia"]:
+                if palabra in texto_card:
+                    promo_texto = palabra.upper()
+                    break
+
+            if precio > 0 and califica_oferta(descuento, cuotas_si, promo_texto):
+                href = urljoin(dominio_base, link_tag["href"])
+                ofertas.append({
+                    "tienda": nombre_tienda,
+                    "titulo": titulo,
+                    "precio": precio,
+                    "precio_lista": precio_lista if precio_lista > precio else 0,
+                    "descuento": descuento,
+                    "cuotas": cuotas_si,
+                    "promo": promo_texto,
+                    "link": href,
+                })
+    except Exception as e:
+        print(f"[{nombre_tienda}] Error buscando '{marca}': {e}")
+    return ofertas
+
+
+# ==========================================
+# ENVÍO A TELEGRAM (EN BLOQUES SEGUROS)
+# ==========================================
+def enviar_telegram(mensaje_html):
     if not TELEGRAM_TOKEN or not CHAT_ID:
-        print("Falta configurar TELEGRAM_TOKEN o CHAT_ID.")
+        print("Faltan TELEGRAM_TOKEN o CHAT_ID en las variables de entorno.")
         return
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
     payload = {
         "chat_id": CHAT_ID,
-        "text": mensaje,
+        "text": mensaje_html,
         "parse_mode": "HTML",
+        "disable_web_page_preview": True,
     }
-    resp = requests.post(url, json=payload, timeout=15)
-    resp.raise_for_status()
+    resp = SESSION.post(url, json=payload, timeout=10)
+    if resp.status_code != 200:
+        print(f"[Telegram] Error HTTP {resp.status_code}: {resp.text}")
 
 
-def buscar_en_mercadolibre(termino):
-    slug = urllib.parse.quote(termino.strip().lower().replace(" ", "-"))
-    url = f"https://listado.mercadolibre.com.ar/{slug}"
-    resp = requests.get(url, headers=HEADERS, timeout=20)
-    resp.raise_for_status()
-    soup = BeautifulSoup(resp.text, "html.parser")
+def despachar_alertas(ofertas):
+    # Quitar duplicados por URL y ordenar de mayor a menor descuento
+    vistas = set()
+    unicas = []
+    for o in ofertas:
+        if o["link"] not in vistas:
+            vistas.add(o["link"])
+            unicas.append(o)
 
-    hallazgos = []
-    for item in soup.select("li.ui-search-layout__item"):
-        titulo_el = item.select_one("h2, a.poly-component__title, .ui-search-item__title")
-        precio_el = item.select_one("span.andes-money-amount__fraction")
-        link_el = item.select_one("a[href]")
+    unicas.sort(key=lambda x: (x["descuento"], x["cuotas"]), reverse=True)
+    top_ofertas = unicas[:MAX_OFERTAS_POR_CORRIDA]
 
-        if not titulo_el or not precio_el or not link_el:
-            continue
+    if not top_ofertas:
+        print("Sin ofertas que superen el filtro en esta corrida.")
+        return
 
-        titulo = titulo_el.get_text(strip=True)
-        titulo_lower = titulo.lower()
+    bloque = f"<b>🔥 Radar de Perfumes ({len(top_ofertas)} ofertas detectadas)</b>\n\n"
+    for o in top_ofertas:
+        titulo = html.escape(o["titulo"])
+        tienda = html.escape(o["tienda"])
+        linea_precio = f"<b>{formatear_pesos(o['precio'])}</b>"
+        if o["precio_lista"]:
+            linea_precio += f" <s>{formatear_pesos(o['precio_lista'])}</s>"
+        if o["descuento"] > 0:
+            linea_precio += f" (<b>-{o['descuento']}%</b>)"
 
-        if any(palabra in titulo_lower for palabra in PALABRAS_EXCLUIDAS):
-            continue
+        extras = []
+        if o["cuotas"] > 0:
+            extras.append(f"💳 {o['cuotas']} cuotas s/i")
+        if o["promo"]:
+            extras.append(f"🏷️ {html.escape(o['promo'])}")
+        linea_extra = f"\n{' | '.join(extras)}" if extras else ""
 
-        precio = parsear_precio(precio_el.get_text(strip=True))
-        link = link_el.get("href", "")
+        item_txt = (
+            f"• <b>{tienda}</b> — {titulo}\n"
+            f"  {linea_precio}{linea_extra}\n"
+            f"  <a href=\"{o['link']}\">Ver publicación</a>\n\n"
+        )
 
-        if precio is not None and 25000 <= precio <= PRECIO_MAXIMO:
-            hallazgos.append((titulo, precio, link))
+        # Telegram limita a 4096 caracteres por mensaje
+        if len(bloque) + len(item_txt) > 3800:
+            enviar_telegram(bloque)
+            bloque = item_txt
+            time.sleep(1)
+        else:
+            bloque += item_txt
 
-    return hallazgos
+    if bloque.strip():
+        enviar_telegram(bloque)
 
 
+# ==========================================
+# EJECUCIÓN PRINCIPAL
+# ==========================================
 def main():
-    alertas = []
-    for termino in BUSQUEDAS:
-        try:
-            resultados = buscar_en_mercadolibre(termino)
-            for titulo, precio, link in resultados[:5]:
-                precio_fmt = f"{precio:,}".replace(",", ".")
-                alertas.append(f"• <b>{titulo}</b>\n  Precio: ${precio_fmt} ARS\n  {link}")
-        except Exception as e:
-            print(f"Error buscando {termino}: {e}")
+    todas = []
+    print(f"Iniciando escaneo de {len(MARCAS)} marcas...")
 
-    if alertas:
-        cuerpo = "<b>Ofertas encontradas bajo $200.000 ARS:</b>\n\n" + "\n\n".join(alertas[:15])
-        enviar_telegram(cuerpo)
-    else:
-        print("No se encontraron publicaciones bajo el límite en esta pasada.")
+    for marca in MARCAS:
+        print(f"--- Buscando: {marca} ---")
+        todas.extend(buscar_mercadolibre(marca))
+        time.sleep(0.25)
+
+        for nombre, dominio in TIENDAS_VTEX.items():
+            todas.extend(buscar_vtex(nombre, dominio, marca))
+            time.sleep(0.2)
+
+        for nombre, url_tpl, dom_base in TIENDAS_WEB:
+            todas.extend(buscar_web_generica(nombre, url_tpl, dom_base, marca))
+            time.sleep(0.2)
+
+    print(f"Total bruto encontrado: {len(todas)}")
+    despachar_alertas(todas)
 
 
 if __name__ == "__main__":
     main()
-  
+        
