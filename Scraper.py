@@ -1,5 +1,3 @@
-
-
 import html
 import os
 import re
@@ -18,8 +16,8 @@ CHAT_ID = os.environ.get("CHAT_ID", "")
 # ==========================================
 # FILTROS DE BÚSQUEDA, PRECIOS Y OFERTAS
 # ==========================================
-DESCUENTO_MINIMO = 30          # % mínimo de descuento real o promedio en combo
-DESCUENTO_MAXIMO = 85          # Tope para descartar errores de carga
+DESCUENTO_MINIMO = 30          # % mínimo de descuento real (ej: 30%)
+DESCUENTO_MAXIMO = 85          # Tope para descartar errores de carga (ej: 85%)
 MIN_CUOTAS_DESTACADAS = 6      # Si tiene >= 20% off + 6 o más cuotas sin interés, también avisa
 MAX_OFERTAS_POR_CORRIDA = 25   # Tope para no saturar Telegram
 INTENTAR_ML_HTML = True        # Intenta leer listado web de ML como respaldo
@@ -142,7 +140,7 @@ CACHE_ML_HTML = {}
 
 
 # ==========================================
-# FUNCIONES AUXILIARES Y PROMOS DE COMBO
+# FUNCIONES AUXILIARES
 # ==========================================
 def limpiar_precio(texto):
     """Convierte formatos argentinos ('$ 145.900,50' o '$145.900') a float."""
@@ -201,42 +199,11 @@ def supera_tope_precio(precio, marca):
     return False
 
 
-def analizar_promo_combo(texto_promo):
-    """
-    Evalúa promos tipo 2x1 o 2da unidad al X% OFF.
-    Devuelve (ahorro_promedio_pct, etiqueta_promo).
-    """
-    if not texto_promo:
-        return 0, ""
-
-    t = texto_promo.lower()
-
-    if re.search(r"\b2x1\b", t):
-        return 50, "2x1 (~50% c/u)"
-
-    # Busca patrones como "2da unidad al 50%", "segunda unidad 60% off", "2do al 70%"
-    match_segunda = re.search(
-        r"(?:2da|2do|segunda|segundo)\s+unidad(?:\s+al|\s+con|\s+de)?\s*(\d{2})\s*%",
-        t,
-    )
-    if match_segunda:
-        pct_segunda = int(match_segunda.group(1))
-        promedio = round(pct_segunda / 2)
-        return promedio, f"2da unid. {pct_segunda}% off (~{promedio}% prom.)"
-
-    return 0, ""
-
-
-def califica_oferta(descuento, cuotas_sin_interes, promo_texto):
-    """Define si la publicación entra como alerta."""
-    ahorro_combo, _ = analizar_promo_combo(promo_texto)
-    descuento_efectivo = max(descuento, ahorro_combo)
-
-    if DESCUENTO_MINIMO <= descuento_efectivo <= DESCUENTO_MAXIMO:
+def califica_oferta(descuento, cuotas_sin_interes):
+    """Define si la publicación entra como alerta según descuento y cuotas sin interés."""
+    if DESCUENTO_MINIMO <= descuento <= DESCUENTO_MAXIMO:
         return True
-    if descuento_efectivo >= 20 and cuotas_sin_interes >= MIN_CUOTAS_DESTACADAS:
-        return True
-    if ahorro_combo >= 25:
+    if descuento >= 20 and cuotas_sin_interes >= MIN_CUOTAS_DESTACADAS:
         return True
     return False
 
@@ -316,7 +283,7 @@ def buscar_mercadolibre(marca):
             cuotas_si = inst.get("quantity", 0) if inst.get("rate") == 0 else 0
             tienda_of = item.get("official_store_name") or "Tienda Oficial ML"
 
-            if califica_oferta(descuento, cuotas_si, ""):
+            if califica_oferta(descuento, cuotas_si):
                 ofertas.append({
                     "tienda": f"ML ({tienda_of})",
                     "titulo": titulo,
@@ -325,7 +292,6 @@ def buscar_mercadolibre(marca):
                     "precio_lista": precio_lista,
                     "descuento": descuento,
                     "cuotas": cuotas_si,
-                    "promo": "",
                     "comparativa": "",
                     "link": item.get("permalink", ""),
                 })
@@ -378,12 +344,7 @@ def buscar_vtex(nombre_tienda, dominio, marca):
                 if inst.get("InterestRate") == 0:
                     cuotas_si = max(cuotas_si, int(inst.get("NumberOfInstallments") or 0))
 
-            teasers = [t.get("Name", "") for t in (offer.get("Teasers") or []) if t.get("Name")]
-            texto_raw_promo = " | ".join(teasers[:3])
-            _, etiqueta_combo = analizar_promo_combo(texto_raw_promo)
-            promo_texto = etiqueta_combo or (" | ".join(teasers[:2]))
-
-            if precio > 0 and califica_oferta(descuento, cuotas_si, texto_raw_promo):
+            if precio > 0 and califica_oferta(descuento, cuotas_si):
                 ofertas.append({
                     "tienda": nombre_tienda,
                     "titulo": titulo,
@@ -392,7 +353,6 @@ def buscar_vtex(nombre_tienda, dominio, marca):
                     "precio_lista": precio_lista if precio_lista > precio else 0,
                     "descuento": descuento,
                     "cuotas": cuotas_si,
-                    "promo": promo_texto,
                     "comparativa": "",
                     "link": prod.get("link", f"https://{dominio}"),
                 })
@@ -451,10 +411,7 @@ def buscar_web_generica(nombre_tienda, url_template, dominio_base, marca):
             if match_cuotas:
                 cuotas_si = int(match_cuotas.group(1))
 
-            _, etiqueta_combo = analizar_promo_combo(texto_card)
-            promo_texto = etiqueta_combo
-
-            if precio > 0 and califica_oferta(descuento, cuotas_si, texto_card):
+            if precio > 0 and califica_oferta(descuento, cuotas_si):
                 href = urljoin(dominio_base, link_tag["href"])
                 ofertas.append({
                     "tienda": nombre_tienda,
@@ -464,7 +421,6 @@ def buscar_web_generica(nombre_tienda, url_template, dominio_base, marca):
                     "precio_lista": precio_lista if precio_lista > precio else 0,
                     "descuento": descuento,
                     "cuotas": cuotas_si,
-                    "promo": promo_texto,
                     "comparativa": "",
                     "link": href,
                 })
@@ -565,8 +521,51 @@ def despachar_alertas(ofertas):
         extras = []
         if o["cuotas"] > 0:
             extras.append(f"💳 {o['cuotas']} cuotas s/i")
-        if o["promo"]:
-            extras.append(f"🏷️ {html.escape(o['promo'])}")
         if o.get("comparativa"):
-            extras.append(html.escape(o["comparativa"]))     
-            linea_extra = f"\n{' | '.join(extras)}" if extras else ""
+            extras.append(html.escape(o["comparativa"]))
+        linea_extra = f"\n{' | '.join(extras)}" if extras else ""
+
+        item_txt = (
+            f"• <b>{tienda}</b> — {titulo}\n"
+            f"  {linea_precio}{linea_extra}\n"
+            f"  <a href=\"{o['link']}\">Ver publicación</a>\n\n"
+        )
+
+        if len(bloque) + len(item_txt) > 3800:
+            enviar_telegram(bloque)
+            bloque = item_txt
+            time.sleep(1)
+        else:
+            bloque += item_txt
+
+    if bloque.strip():
+        enviar_telegram(bloque)
+
+
+# ==========================================
+# EJECUCIÓN PRINCIPAL
+# ==========================================
+def main():
+    todas = []
+    print(f"Iniciando escaneo de {len(MARCAS)} marcas...")
+
+    for marca in MARCAS:
+        print(f"--- Buscando: {marca} ---")
+        todas.extend(buscar_mercadolibre(marca))
+        time.sleep(0.25)
+
+        for nombre, dominio in TIENDAS_VTEX.items():
+            todas.extend(buscar_vtex(nombre, dominio, marca))
+            time.sleep(0.2)
+
+        for nombre, url_tpl, dom_base in TIENDAS_WEB:
+            todas.extend(buscar_web_generica(nombre, url_tpl, dom_base, marca))
+            time.sleep(0.2)
+
+    print(f"Total bruto encontrado: {len(todas)}")
+    despachar_alertas(todas)
+
+
+if __name__ == "__main__":
+    main()
+    
