@@ -568,6 +568,5 @@ def despachar_alertas(ofertas):
         if o["promo"]:
             extras.append(f"🏷️ {html.escape(o['promo'])}")
         if o.get("comparativa"):
-            extras.append(html.escape(o["comparativa"]))
-                linea_extra = f"\n{' | '.join(extras)}" if extras else ""
-            
+            extras.append(html.escape(o["comparativa"]))     
+            linea_extra = f"\n{' | '.join(extras)}" if extras else ""
